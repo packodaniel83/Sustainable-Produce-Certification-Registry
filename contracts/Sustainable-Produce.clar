@@ -6,6 +6,9 @@
 (define-constant ERR_EXPIRED_CERTIFICATION (err u104))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u105))
 
+(define-constant ERR_TRANSFER_UNAUTHORIZED (err u106))
+(define-constant ERR_CERTIFICATION_NOT_TRANSFERABLE (err u107))
+
 (define-fungible-token eco-token)
 
 (define-data-var token-name (string-ascii 32) "EcoCert Token")
@@ -263,3 +266,110 @@
   (try! (add-certification-type "SUSTAINABLE" u600000 u180))
   (try! (add-certification-type "LOCAL" u400000 u90))
 )
+
+
+(define-map certification-transfers uint (list 10 principal))
+
+(define-public (transfer-certification (cert-id uint) (new-owner principal))
+  (let (
+    (cert (unwrap! (map-get? certifications cert-id) ERR_NOT_FOUND))
+    (current-owner (get producer cert))
+  )
+    (asserts! (is-eq tx-sender current-owner) ERR_TRANSFER_UNAUTHORIZED)
+    (asserts! (get verified cert) ERR_CERTIFICATION_NOT_TRANSFERABLE)
+    (asserts! (< stacks-block-height (get expiry-date cert)) ERR_EXPIRED_CERTIFICATION)
+    
+    (let (
+      (current-transfers (default-to (list) (map-get? certification-transfers cert-id)))
+      (updated-transfers (unwrap! (as-max-len? (append current-transfers current-owner) u10) ERR_NOT_FOUND))
+    )
+      (map-set certification-transfers cert-id updated-transfers)
+      (map-set certifications cert-id
+        (merge cert { producer: new-owner })
+      )
+      
+      (match (map-get? producer-profiles new-owner)
+        profile (map-set producer-profiles new-owner
+          (merge profile { 
+            total-certifications: (+ (get total-certifications profile) u1)
+          })
+        )
+        (map-set producer-profiles new-owner
+          {
+            name: "Transferred Owner",
+            location: "Unknown",
+            total-certifications: u1,
+            reputation-score: u50,
+            active: true
+          }
+        )
+      )
+      
+      (match (map-get? producer-profiles current-owner)
+        profile (map-set producer-profiles current-owner
+          (merge profile { 
+            total-certifications: (- (get total-certifications profile) u1)
+          })
+        )
+        false
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (batch-transfer-certifications (cert-ids (list 5 uint)) (new-owner principal))
+  (let (
+    (transfer-results (map transfer-single-cert cert-ids))
+  )
+    (asserts! (is-eq (len (filter is-ok-result transfer-results)) (len cert-ids)) ERR_NOT_FOUND)
+    (ok true)
+  )
+)
+
+(define-private (transfer-single-cert (cert-id uint))
+  (transfer-certification cert-id tx-sender)
+)
+
+(define-private (is-ok-result (result (response bool uint)))
+  (is-ok result)
+)
+
+(define-read-only (get-certification-transfer-history (cert-id uint))
+  (map-get? certification-transfers cert-id)
+)
+
+(define-read-only (get-certification-current-owner (cert-id uint))
+  (match (map-get? certifications cert-id)
+    cert (some (get producer cert))
+    none
+  )
+)
+
+(define-read-only (count-transferred-certifications (owner principal))
+  (let (
+    (cert-1 (if (is-owner-of-cert owner u1) u1 u0))
+    (cert-2 (if (is-owner-of-cert owner u2) u1 u0))
+    (cert-3 (if (is-owner-of-cert owner u3) u1 u0))
+    (cert-4 (if (is-owner-of-cert owner u4) u1 u0))
+    (cert-5 (if (is-owner-of-cert owner u5) u1 u0))
+    (cert-6 (if (is-owner-of-cert owner u6) u1 u0))
+    (cert-7 (if (is-owner-of-cert owner u7) u1 u0))
+    (cert-8 (if (is-owner-of-cert owner u8) u1 u0))
+    (cert-9 (if (is-owner-of-cert owner u9) u1 u0))
+    (cert-10 (if (is-owner-of-cert owner u10) u1 u0))
+  )
+    (+ cert-1 cert-2 cert-3 cert-4 cert-5 cert-6 cert-7 cert-8 cert-9 cert-10)
+  )
+)
+
+
+
+(define-private (is-owner-of-cert (owner principal) (cert-id uint))
+  (match (get-certification-current-owner cert-id)
+    current-owner (is-eq current-owner owner)
+    false
+  )
+)
+
+
