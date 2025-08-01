@@ -6,6 +6,17 @@
 (define-constant ERR_EXPIRED_CERTIFICATION (err u104))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u105))
 
+(define-constant ERR_INSUFFICIENT_STAKE (err u200))
+(define-constant ERR_DISPUTE_EXISTS (err u201))
+(define-constant ERR_NO_DISPUTE (err u202))
+(define-constant ERR_DISPUTE_EXPIRED (err u203))
+(define-constant ERR_UNAUTHORIZED_RESOLVER (err u204))
+(define-constant ERR_INVALID_RESOLUTION (err u205))
+
+(define-data-var min-stake-amount uint u5000000)
+(define-data-var dispute-period uint u1440)
+(define-data-var next-dispute-id uint u1)
+
 (define-constant ERR_TRANSFER_UNAUTHORIZED (err u106))
 (define-constant ERR_CERTIFICATION_NOT_TRANSFERABLE (err u107))
 
@@ -373,3 +384,117 @@
 )
 
 
+(define-map certifier-stakes principal uint)
+(define-map certification-stakes uint 
+  {
+    certifier: principal,
+    stake-amount: uint,
+    certification-id: uint
+  }
+)
+
+(define-map disputes uint
+  {
+    certification-id: uint,
+    challenger: principal,
+    certifier: principal,
+    stake-amount: uint,
+    challenge-block: uint,
+    resolved: bool,
+    resolution: (optional bool)
+  }
+)
+
+(define-public (stake-tokens (amount uint))
+  (let ((current-stake (default-to u0 (map-get? certifier-stakes tx-sender))))
+    (asserts! (>= amount (var-get min-stake-amount)) ERR_INSUFFICIENT_STAKE)
+    (try! (ft-transfer? eco-token amount tx-sender (as-contract tx-sender)))
+    (map-set certifier-stakes tx-sender (+ current-stake amount))
+    (ok true)
+  )
+)
+
+(define-public (stake-for-certification (cert-id uint))
+  (let (
+    (available-stake (default-to u0 (map-get? certifier-stakes tx-sender)))
+    (required-stake (var-get min-stake-amount))
+  )
+    (asserts! (>= available-stake required-stake) ERR_INSUFFICIENT_STAKE)
+    (map-set certification-stakes cert-id
+      {
+        certifier: tx-sender,
+        stake-amount: required-stake,
+        certification-id: cert-id
+      }
+    )
+    (map-set certifier-stakes tx-sender (- available-stake required-stake))
+    (ok true)
+  )
+)
+
+(define-public (challenge-certification (cert-id uint))
+  (let (
+    (dispute-id (var-get next-dispute-id))
+    (stake-info (unwrap! (map-get? certification-stakes cert-id) ERR_NOT_FOUND))
+    (challenge-amount (get stake-amount stake-info))
+  )
+    (asserts! (is-none (get-active-dispute cert-id)) ERR_DISPUTE_EXISTS)
+    (try! (ft-transfer? eco-token challenge-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set disputes dispute-id
+      {
+        certification-id: cert-id,
+        challenger: tx-sender,
+        certifier: (get certifier stake-info),
+        stake-amount: challenge-amount,
+        challenge-block: stacks-block-height,
+        resolved: false,
+        resolution: none
+      }
+    )
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (resolve-dispute (dispute-id uint) (uphold-challenge bool))
+  (let ((dispute (unwrap! (map-get? disputes dispute-id) ERR_NO_DISPUTE)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED_RESOLVER)
+    (asserts! (not (get resolved dispute)) ERR_INVALID_RESOLUTION)
+    (asserts! (< (+ (get challenge-block dispute) (var-get dispute-period)) stacks-block-height) ERR_DISPUTE_EXPIRED)
+    
+    (let (
+      (total-amount (* (get stake-amount dispute) u2))
+      (winner (if uphold-challenge (get challenger dispute) (get certifier dispute)))
+    )
+      (try! (as-contract (ft-transfer? eco-token total-amount tx-sender winner)))
+      (map-set disputes dispute-id
+        (merge dispute { resolved: true, resolution: (some uphold-challenge) })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-certifier-stake (certifier principal))
+  (default-to u0 (map-get? certifier-stakes certifier))
+)
+
+(define-read-only (get-certification-stake (cert-id uint))
+  (map-get? certification-stakes cert-id)
+)
+
+(define-read-only (get-dispute (dispute-id uint))
+  (map-get? disputes dispute-id)
+)
+
+(define-private (get-active-dispute (cert-id uint))
+  (let ((dispute-id u1))
+    (match (map-get? disputes dispute-id)
+      dispute (if (and (is-eq (get certification-id dispute) cert-id) (not (get resolved dispute)))
+                  (some dispute-id)
+                  none)
+      none
+    )
+  )
+)
