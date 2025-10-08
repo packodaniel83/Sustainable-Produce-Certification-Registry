@@ -17,6 +17,14 @@
 (define-constant ERR_INVALID_AUDIT_RANGE (err u301))
 (define-constant ERR_AUDIT_NOT_FOUND (err u302))
 
+(define-constant ERR_RENEWAL_TOO_EARLY (err u400))
+(define-constant ERR_RENEWAL_EXPIRED (err u401))
+(define-constant ERR_NO_RENEWAL_DISCOUNT (err u402))
+
+(define-data-var renewal-window-blocks uint u720)
+(define-data-var early-renewal-discount uint u20)
+(define-data-var loyalty-threshold uint u3)
+
 (define-data-var next-audit-id uint u1)
 
 (define-data-var min-stake-amount uint u5000000)
@@ -609,4 +617,87 @@
 
 (define-read-only (get-next-audit-id)
   (var-get next-audit-id)
+)
+
+
+(define-map certification-renewals uint
+  {
+    original-cert-id: uint,
+    renewal-count: uint,
+    total-discount-applied: uint,
+    last-renewal-block: uint
+  }
+)
+
+(define-map producer-renewal-stats principal
+  {
+    total-renewals: uint,
+    consecutive-renewals: uint,
+    lifetime-discount: uint
+  }
+)
+
+(define-public (renew-certification (cert-id uint))
+  (let (
+    (cert (unwrap! (map-get? certifications cert-id) ERR_NOT_FOUND))
+    (producer (get producer cert))
+    (cert-type-data (unwrap! (map-get? certification-types (get certification-type cert)) ERR_NOT_FOUND))
+    (renewal-data (default-to 
+      { original-cert-id: cert-id, renewal-count: u0, total-discount-applied: u0, last-renewal-block: u0 }
+      (map-get? certification-renewals cert-id)))
+    (producer-stats (default-to 
+      { total-renewals: u0, consecutive-renewals: u0, lifetime-discount: u0 }
+      (map-get? producer-renewal-stats producer)))
+    (blocks-until-expiry (- (get expiry-date cert) stacks-block-height))
+    (base-reward (get token-reward cert-type-data))
+    (discount-percentage (calculate-renewal-discount (get consecutive-renewals producer-stats) blocks-until-expiry))
+    (discount-amount (/ (* base-reward discount-percentage) u100))
+    (final-reward (- base-reward discount-amount))
+    (new-expiry (+ (get expiry-date cert) (get validity-period cert-type-data)))
+  )
+    (asserts! (is-eq tx-sender producer) ERR_UNAUTHORIZED)
+    (asserts! (<= blocks-until-expiry (var-get renewal-window-blocks)) ERR_RENEWAL_TOO_EARLY)
+    (asserts! (> blocks-until-expiry u0) ERR_RENEWAL_EXPIRED)
+    
+    (map-set certifications cert-id
+      (merge cert { expiry-date: new-expiry, token-reward: final-reward })
+    )
+    
+    (map-set certification-renewals cert-id
+      (merge renewal-data {
+        renewal-count: (+ (get renewal-count renewal-data) u1),
+        total-discount-applied: (+ (get total-discount-applied renewal-data) discount-amount),
+        last-renewal-block: stacks-block-height
+      })
+    )
+    
+    (map-set producer-renewal-stats producer
+      (merge producer-stats {
+        total-renewals: (+ (get total-renewals producer-stats) u1),
+        consecutive-renewals: (+ (get consecutive-renewals producer-stats) u1),
+        lifetime-discount: (+ (get lifetime-discount producer-stats) discount-amount)
+      })
+    )
+    
+    (try! (ft-mint? eco-token final-reward producer))
+    (ok { renewed-cert-id: cert-id, discount-applied: discount-amount, new-expiry: new-expiry })
+  )
+)
+
+(define-private (calculate-renewal-discount (consecutive uint) (blocks-remaining uint))
+  (let (
+    (loyalty-bonus (if (>= consecutive (var-get loyalty-threshold)) u10 u0))
+    (early-bonus (if (>= blocks-remaining (/ (var-get renewal-window-blocks) u2)) 
+                     (var-get early-renewal-discount) u0))
+  )
+    (+ loyalty-bonus early-bonus)
+  )
+)
+
+(define-read-only (get-renewal-info (cert-id uint))
+  (map-get? certification-renewals cert-id)
+)
+
+(define-read-only (get-producer-renewal-stats (producer principal))
+  (map-get? producer-renewal-stats producer)
 )
