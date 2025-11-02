@@ -701,3 +701,74 @@
 (define-read-only (get-producer-renewal-stats (producer principal))
   (map-get? producer-renewal-stats producer)
 )
+
+(define-read-only (batch-verify-certifications (cert-ids (list 20 uint)))
+  (let (
+    (verification-results (map get-verification-status cert-ids))
+    (valid-results (filter is-verified-valid verification-results))
+    (expired-results (filter is-verified-expired verification-results))
+    (revoked-results (filter is-verified-revoked verification-results))
+  )
+    {
+      total-checked: (len cert-ids),
+      valid-count: (len valid-results),
+      expired-count: (len expired-results),
+      revoked-count: (len revoked-results),
+      validity-rate: (calculate-validity-rate (len valid-results) (len cert-ids)),
+      total-value: (fold + (map extract-token-value valid-results) u0),
+      certifications: verification-results
+    }
+  )
+)
+
+(define-private (get-verification-status (cert-id uint))
+  (match (map-get? certifications cert-id)
+    cert {
+      cert-id: cert-id,
+      verified: (get verified cert),
+      expired: (>= stacks-block-height (get expiry-date cert)),
+      is-valid: (and (get verified cert) (< stacks-block-height (get expiry-date cert))),
+      producer: (get producer cert),
+      certifier: (get certifier cert),
+      cert-type: (get certification-type cert),
+      token-value: (get token-reward cert),
+      blocks-until-expiry: (if (< stacks-block-height (get expiry-date cert))
+                               (- (get expiry-date cert) stacks-block-height)
+                               u0)
+    }
+    { cert-id: cert-id, verified: false, expired: false, is-valid: false, 
+      producer: tx-sender, certifier: tx-sender, cert-type: "", 
+      token-value: u0, blocks-until-expiry: u0 }
+  )
+)
+
+(define-private (is-verified-valid (result {cert-id: uint, verified: bool, expired: bool, is-valid: bool, producer: principal, certifier: principal, cert-type: (string-ascii 50), token-value: uint, blocks-until-expiry: uint}))
+  (get is-valid result)
+)
+
+(define-private (is-verified-expired (result {cert-id: uint, verified: bool, expired: bool, is-valid: bool, producer: principal, certifier: principal, cert-type: (string-ascii 50), token-value: uint, blocks-until-expiry: uint}))
+  (and (not (get is-valid result)) (get expired result))
+)
+
+(define-private (is-verified-revoked (result {cert-id: uint, verified: bool, expired: bool, is-valid: bool, producer: principal, certifier: principal, cert-type: (string-ascii 50), token-value: uint, blocks-until-expiry: uint}))
+  (and (not (get verified result)) (not (get expired result)))
+)
+
+(define-private (extract-token-value (result {cert-id: uint, verified: bool, expired: bool, is-valid: bool, producer: principal, certifier: principal, cert-type: (string-ascii 50), token-value: uint, blocks-until-expiry: uint}))
+  (if (get is-valid result) (get token-value result) u0)
+)
+
+(define-private (calculate-validity-rate (valid-count uint) (total-count uint))
+  (if (is-eq total-count u0)
+      u0
+      (/ (* valid-count u100) total-count))
+)
+
+(define-read-only (get-producer-dashboard (producer principal) (cert-ids (list 20 uint)))
+  (let ((verification-data (batch-verify-certifications cert-ids)))
+    (merge verification-data { 
+      producer: producer,
+      producer-profile: (map-get? producer-profiles producer)
+    })
+  )
+)
